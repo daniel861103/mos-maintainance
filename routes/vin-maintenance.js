@@ -1,11 +1,27 @@
 // routes/vin-maintenance.js
+
+/**
+ * @fileoverview This file defines the Express router for the /api/vin-maintenance endpoint.
+ * It handles requests for retrieving vehicle maintenance schedules based on a Vehicle Identification Number (VIN).
+ * It decodes the VIN using the NHTSA API, fetches the corresponding maintenance data, and provides filtering options.
+ */
+
 const express = require('express');
 const router = express.Router();
 const { MongoClient } = require('mongodb');
 
+/**
+ * Creates a standardized key from a string by converting it to lowercase and removing special characters.
+ * @param {string} s The input string.
+ * @returns {string} The standardized key.
+ */
 const key = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '');
 
-// --- NHTSA VIN decode (built-in fetch on Node 18+) ---
+/**
+ * Decodes a VIN using the NHTSA vPIC API to get the vehicle's year, make, and model.
+ * @param {string} vin The Vehicle Identification Number.
+ * @returns {Promise<object|null>} A promise that resolves to an object with year, make, and model, or null if decoding fails.
+ */
 async function decodeVinWithNHTSA(vin) {
   const url = `https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVin/${encodeURIComponent(vin)}?format=json`;
   const resp = await fetch(url);
@@ -22,7 +38,12 @@ async function decodeVinWithNHTSA(vin) {
   return { year, make, model };
 }
 
-// --- text cleanup helpers ---
+/**
+ * Removes leading/trailing whitespace and quotes from a string.
+ * It also handles cases where quotes are doubled inside the string.
+ * @param {*} v The value to clean.
+ * @returns {string|null} The cleaned string, or null if the result is empty.
+ */
 const stripQuotes = (v) => {
   if (v == null) return v;
   let s = String(v).trim();
@@ -31,7 +52,12 @@ const stripQuotes = (v) => {
   return s === '' ? null : s;
 };
 
-// Merge case: name starts with a quote and notes ends with a quote -> combine.
+/**
+ * Cleans and sanitizes a service object by trimming and stripping quotes from its various fields.
+ * It also handles a special case where a service's name and notes are split across two fields and need to be merged.
+ * @param {object} svc The service object to sanitize.
+ * @returns {object} The sanitized service object.
+ */
 function sanitizeService(svc) {
   let name = stripQuotes(svc.name);
   let notes = stripQuotes(svc.notes);
@@ -48,7 +74,7 @@ function sanitizeService(svc) {
     ? { name: stripQuotes(svc.schedule.name), description: stripQuotes(svc.schedule.description) }
     : undefined;
 
-  // clean arrays
+  // Clean all string fields within the nested arrays
   const intervals = Array.isArray(svc.intervals) ? svc.intervals.map(i => ({
     type: stripQuotes(i.type), value: i.value, units: stripQuotes(i.units), initial: i.initial
   })) : [];
@@ -70,13 +96,29 @@ function sanitizeService(svc) {
   };
 }
 
+/**
+ * Determines the schedule kind (e.g., 'normal' or 'severe') based on the service's schedule name.
+ * @param {object} svc The service object.
+ * @returns {string} 'severe' or 'normal'.
+ */
 function scheduleKind(svc) {
   const label = (svc.schedule?.name || '').toLowerCase();
   return label.includes('severe') ? 'severe' : 'normal';
 }
 
-// --- GET /api/vin-maintenance?vin=...&schedule=normal|severe|all&trans=auto|manual ---
+/**
+ * @route GET /api/vin-maintenance
+ * @description Retrieves maintenance services for a given VIN.
+ * @param {string} req.query.vin - The Vehicle Identification Number (11+ characters).
+ * @param {string} [req.query.schedule=all] - The type of maintenance schedule to return ('normal', 'severe', or 'all').
+ * @param {string} [req.query.trans] - The transmission type to filter by ('auto' or 'manual').
+ * @returns {object} 200 - An object containing the VIN, decoded vehicle info, and the list of services.
+ * @returns {object} 400 - An error message if the VIN is missing or too short.
+ * @returns {object} 404 - An error message if the VIN cannot be decoded or no data is found.
+ * @returns {object} 500 - An error message for internal server errors.
+ */
 router.get('/', async (req, res) => {
+  // Extract and validate query parameters
   const { vin } = req.query;
   const schedule = String(req.query.schedule || 'all').toLowerCase(); // normal | severe | all
   const trans = String(req.query.trans || '').toLowerCase();          // auto | manual | ""
@@ -87,9 +129,11 @@ router.get('/', async (req, res) => {
 
   let client;
   try {
+    // 1. Decode the VIN to get year, make, and model
     const decoded = await decodeVinWithNHTSA(String(vin).trim());
     if (!decoded) return res.status(404).json({ error: 'Could not decode Year/Make/Model from VIN' });
 
+    // 2. Fetch maintenance data from the database using decoded information
     const { year, make, model } = decoded;
     const makeKey = key(make);
     const modelKey = key(model);
@@ -98,28 +142,32 @@ router.get('/', async (req, res) => {
     const db = client.db(process.env.MONGO_DB);
     const col = db.collection('services_by_ymm');
 
+    // Find the document using the fast path (indexed keys) or fallback (_id)
     let doc = await col.findOne({ year, make_key: makeKey, model_key: modelKey });
     if (!doc) doc = await col.findOne({ _id: `${year}|${make}|${model}` });
     if (!doc) {
       return res.status(404).json({ error: 'No maintenance data for decoded Year/Make/Model', decoded });
     }
 
-    // sanitize + filter
+    // 3. Sanitize and filter the retrieved services based on query parameters
     let services = (doc.services || []).map(sanitizeService);
 
+    // Filter by schedule type (normal or severe)
     if (schedule === 'normal' || schedule === 'severe') {
       services = services.filter(svc => scheduleKind(svc) === schedule);
     }
 
+    // Filter by transmission type
     if (trans === 'auto' || trans === 'automatic') {
       services = services.filter(svc => !svc.trans_notes || svc.trans_notes.toLowerCase().includes('auto'));
     } else if (trans === 'manual') {
       services = services.filter(svc => !svc.trans_notes || svc.trans_notes.toLowerCase().includes('manual'));
     }
 
-    // Optional: stable sort by category then name
+    // 4. Sort the final list of services for consistent ordering
     services.sort((a,b) => (a.category||'').localeCompare(b.category||'') || (a.name||'').localeCompare(b.name||''));
 
+    // 5. Return the final response
     res.json({
       vin,
       decoded: { year, make, model },
@@ -130,6 +178,7 @@ router.get('/', async (req, res) => {
     console.error('GET /api/vin-maintenance error:', err);
     res.status(500).json({ error: 'Internal server error' });
   } finally {
+    // Ensure the database connection is closed
     if (client) await client.close();
   }
 });

@@ -1,14 +1,28 @@
 // routes/vin-next-due.js
-// Compute due / upcoming maintenance from VIN + usage (odometer, monthsInService)
+
+/**
+ * @fileoverview This file defines the Express router for the /api/vin-next-due endpoint.
+ * It computes which maintenance services are due or upcoming for a vehicle based on its VIN,
+ * odometer reading, and months in service. It contains complex logic for evaluating maintenance intervals.
+ */
 
 const express = require('express');
 const router = express.Router();
 const { MongoClient } = require('mongodb');
 
 // --- small utils ---
+/**
+ * Creates a standardized key from a string.
+ * @param {string} s The input string.
+ * @returns {string} The standardized key.
+ */
 const key = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '');
 
-// Built-in fetch (Node 18+)
+/**
+ * Decodes a VIN using the NHTSA vPIC API.
+ * @param {string} vin The Vehicle Identification Number.
+ * @returns {Promise<object|null>} An object with year, make, and model, or null if decoding fails.
+ */
 async function decodeVinWithNHTSA(vin) {
   const url = `https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVin/${encodeURIComponent(vin)}?format=json`;
   const resp = await fetch(url);
@@ -26,6 +40,11 @@ async function decodeVinWithNHTSA(vin) {
 }
 
 // --- text cleanup helpers (same idea used in your other route) ---
+/**
+ * Removes quotes and whitespace from a string.
+ * @param {*} v The value to clean.
+ * @returns {string|null} The cleaned string.
+ */
 const stripQuotes = (v) => {
   if (v == null) return v;
   let s = String(v).trim();
@@ -34,7 +53,11 @@ const stripQuotes = (v) => {
   return s === '' ? null : s;
 };
 
-// Merge case: name starts quoted & notes ends quoted -> combine
+/**
+ * Cleans and sanitizes a service object.
+ * @param {object} svc The service object to sanitize.
+ * @returns {object} The sanitized service object.
+ */
 function sanitizeService(svc) {
   let name = stripQuotes(svc.name);
   let notes = stripQuotes(svc.notes);
@@ -71,12 +94,23 @@ function sanitizeService(svc) {
   };
 }
 
+/**
+ * Determines the schedule kind ('normal' or 'severe') for a service.
+ * @param {object} svc The service object.
+ * @returns {string} 'severe' or 'normal'.
+ */
 const scheduleKind = (svc) => {
   const label = (svc.schedule?.name || '').toLowerCase();
   return label.includes('severe') ? 'severe' : 'normal';
 };
 
-// --- units & threshold helpers ---
+// --- Maintenance Interval Calculation Helpers ---
+
+/**
+ * Normalizes maintenance interval units (e.g., 'miles', 'months').
+ * @param {string} u The raw unit string.
+ * @returns {string|null} The normalized unit string.
+ */
 const normUnits = (u) => {
   const s = String(u || '').toLowerCase();
   if (s.startsWith('mile')) return 'miles';
@@ -85,7 +119,12 @@ const normUnits = (u) => {
   return s || null;
 };
 
-// For "Every" rules
+/**
+ * Calculates the next and last service points for a recurring ("Every") interval.
+ * @param {number} current The current usage value (e.g., odometer reading).
+ * @param {object} rule The interval rule, containing `value` and optional `initial` offset.
+ * @returns {object} An object with `next`, `last`, and `due` status.
+ */
 function nextFromEvery(current, { value, initial = 0 }) {
   const v = Number(value || 0);
   const i0 = Number(initial || 0);
@@ -100,7 +139,12 @@ function nextFromEvery(current, { value, initial = 0 }) {
   return { next, last, due };
 }
 
-// For multiple "At" thresholds (e.g., 15k, 30k, 60k): compare against the nearest crossed step
+/**
+ * Determines the due status for a service with specific ("At") thresholds (e.g., 15k, 30k miles).
+ * @param {number} current The current usage value.
+ * @param {number[]} thresholds An array of usage thresholds.
+ * @returns {object} An object with `due` status, `last` and `next` thresholds, and `overdueBy` amount.
+ */
 function statusAt(current, thresholds) {
   if (!Number.isFinite(current) || !thresholds?.length) {
     return { due: false, last: null, next: thresholds?.length ? Math.min(...thresholds) : null, overdueBy: null };
@@ -116,7 +160,13 @@ function statusAt(current, thresholds) {
   return { due, last, next, overdueBy };
 }
 
-// For multiple "Every" rules: take the nearest next; if any is overdue, mark due
+/**
+ * Determines the due status for a service with multiple recurring ("Every") rules.
+ * It finds the most urgent rule (i.e., the one with the nearest 'next' service point).
+ * @param {number} current The current usage value.
+ * @param {object[]} everyRules An array of "Every" interval rules.
+ * @returns {object} An object with `due` status, `last` and `next` service points, and `overdueBy` amount.
+ */
 function statusEvery(current, everyRules) {
   if (!Number.isFinite(current) || !everyRules?.length) {
     return { due: false, last: null, next: null, overdueBy: null };
@@ -140,7 +190,14 @@ function statusEvery(current, everyRules) {
   };
 }
 
-// Core evaluator: computes due/upcoming with horizons
+/**
+ * The core evaluation function that computes the due and upcoming status of a single maintenance service.
+ * It aggregates the results from both "At" and "Every" rules for both miles and months.
+ * @param {object} service The service object, including its intervals.
+ * @param {object} usage The vehicle's current usage (`miles` and `months`).
+ * @param {object} horizons The lookahead distances for determining "upcoming" status (`miles` and `months`).
+ * @returns {object} An object detailing the service's `due` and `upcoming` status and the triggers.
+ */
 function computeDue(service, usage, horizons) {
   const miles = Number.isFinite(usage.miles) ? usage.miles : null;
   const months = Number.isFinite(usage.months) ? usage.months : null;
@@ -201,8 +258,23 @@ function computeDue(service, usage, horizons) {
   };
 }
 
-// GET /api/vin-next-due?vin=...&odometer=...&monthsInService=...&schedule=normal|severe|all&trans=auto|manual&horizonMiles=1000&horizonMonths=1
+/**
+ * @route GET /api/vin-next-due
+ * @description Computes due and upcoming maintenance services for a given VIN and usage.
+ * @param {string} req.query.vin - The VIN of the vehicle.
+ * @param {number} [req.query.odometer] - The current odometer reading in miles.
+ * @param {number} [req.query.monthsInService] - The number of months the vehicle has been in service.
+ * @param {string} [req.query.schedule=all] - The maintenance schedule to use ('normal', 'severe', 'all').
+ * @param {string} [req.query.trans] - The transmission type to filter by ('auto', 'manual').
+ * @param {number} [req.query.horizonMiles=1000] - The lookahead window in miles for "upcoming" services.
+ * @param {number} [req.query.horizonMonths=1] - The lookahead window in months for "upcoming" services.
+ * @returns {object} 200 - A JSON object with lists of `dueNow` and `upcoming` services.
+ * @returns {object} 400 - An error message if required parameters are missing.
+ * @returns {object} 404 - An error message if the VIN cannot be decoded or no data is found.
+ * @returns {object} 500 - An error message for internal server errors.
+ */
 router.get('/', async (req, res) => {
+  // --- 1. Extract and validate query parameters ---
   const { vin } = req.query;
   if (!vin || String(vin).length < 11) {
     return res.status(400).json({ error: 'vin is required (>= 11 chars)' });
@@ -222,11 +294,10 @@ router.get('/', async (req, res) => {
 
   let client;
   try {
-    // 1) VIN -> year/make/model
+    // --- 2. Decode VIN and fetch maintenance data ---
     const decoded = await decodeVinWithNHTSA(String(vin).trim());
     if (!decoded) return res.status(404).json({ error: 'Could not decode Year/Make/Model from VIN' });
 
-    // 2) Fetch YMM document
     const { year, make, model } = decoded;
     const makeKey = key(make);
     const modelKey = key(model);
@@ -239,7 +310,7 @@ router.get('/', async (req, res) => {
     if (!doc) doc = await col.findOne({ _id: `${year}|${make}|${model}` });
     if (!doc) return res.status(404).json({ error: 'No maintenance data for decoded Year/Make/Model', decoded });
 
-    // 3) sanitize + filter by schedule/trans
+    // --- 3. Sanitize and filter services based on schedule and transmission ---
     let services = (doc.services || []).map(sanitizeService);
 
     if (schedule === 'normal' || schedule === 'severe') {
@@ -252,12 +323,14 @@ router.get('/', async (req, res) => {
       services = services.filter(s => !s.trans_notes || s.trans_notes.toLowerCase().includes('manual'));
     }
 
-    // 4) compute due / upcoming
+    // --- 4. Compute due/upcoming status for each service ---
     const usage = { miles: Number.isFinite(odometer) ? odometer : null, months: Number.isFinite(monthsInService) ? monthsInService : null };
     const horizons = { miles: horizonMiles, months: horizonMonths };
 
     const enriched = services
+      // Only consider services that have defined intervals
       .filter(s => Array.isArray(s.intervals) && s.intervals.length)
+      // Add `due`, `upcoming`, and `triggers` fields to each service
       .map(s => {
         const calc = computeDue(s, usage, horizons);
         return {
@@ -272,6 +345,7 @@ router.get('/', async (req, res) => {
         };
       });
 
+    // --- 5. Separate and sort the results ---
     const sortByCatName = (a, b) =>
       (a.category || '').localeCompare(b.category || '') ||
       (a.name || '').localeCompare(b.name || '');
@@ -279,6 +353,7 @@ router.get('/', async (req, res) => {
     const dueNow = enriched.filter(e => e.due).sort(sortByCatName);
     const upcoming = enriched.filter(e => !e.due && e.upcoming).sort(sortByCatName);
 
+    // --- 6. Return the final response ---
     res.json({
       vin,
       decoded: { year, make, model },
@@ -298,6 +373,7 @@ router.get('/', async (req, res) => {
     console.error('GET /api/vin-next-due error:', err);
     res.status(500).json({ error: 'Internal server error' });
   } finally {
+    // Ensure the database connection is closed
     if (client) await client.close();
   }
 });

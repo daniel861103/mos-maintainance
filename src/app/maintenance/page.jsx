@@ -1,5 +1,12 @@
 "use client";
 
+/**
+ * @fileoverview This file defines the Maintenance page, which serves as a prototype or MVP
+ * for displaying vehicle maintenance recommendations. It is a self-contained client-side component
+ * that fetches data for a hardcoded VIN and displays it in two different views: one for a
+ * service advisor and one for a customer.
+ */
+
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
@@ -12,19 +19,36 @@ import {
   Snowflake,
 } from "lucide-react";
 
-/**
- * MOS Maintenance MVP (JS) – Advisor + Customer Views
- * - No external UI libs; simple inline components
- * - Lucide icons (no emojis) to avoid encoding issues
- */
+// --- Simple UI Primitive Components ---
 
-// ------------------ SIMPLE UI PRIMITIVES ------------------
+/**
+ * A simple card component for displaying content in a styled container.
+ * @param {object} props - The component props.
+ * @param {React.ReactNode} props.children - The content to display inside the card.
+ * @returns {JSX.Element} The rendered card component.
+ */
 function Card({ children }) {
   return <div className="rounded-2xl shadow border border-gray-200 bg-white">{children}</div>;
 }
+/**
+ * A component for the content area of a Card.
+ * @param {object} props - The component props.
+ * @param {React.ReactNode} props.children - The content.
+ * @param {string} [props.className=""] - Additional CSS classes.
+ * @returns {JSX.Element} The rendered card content component.
+ */
 function CardContent({ children, className = "" }) {
   return <div className={`p-4 ${className}`}>{children}</div>;
 }
+
+/**
+ * A simple button component with default and outline variants.
+ * @param {object} props - The component props.
+ * @param {React.ReactNode} props.children - The button content.
+ * @param {string} [props.variant="default"] - The button style variant ('default' or 'outline').
+ * @param {string} [props.className=""] - Additional CSS classes.
+ * @returns {JSX.Element} The rendered button component.
+ */
 function Button({ children, variant = "default", className = "", ...props }) {
   const base = "inline-flex items-center justify-center rounded-xl px-3 py-2 text-sm font-medium";
   const styles = variant === "outline"
@@ -37,14 +61,26 @@ function Button({ children, variant = "default", className = "", ...props }) {
   );
 }
 
-// ------------------ API HELPERS ------------------
+// --- API Helper ---
+
+/**
+ * A simple async function to perform a GET request using fetch.
+ * @param {string} path - The API endpoint path.
+ * @returns {Promise<object>} A promise that resolves to the JSON response.
+ */
 async function apiGet(path) {
   const res = await fetch(path, { cache: "no-store" });
   if (!res.ok) throw new Error(`GET ${path} failed`);
   return res.json();
 }
 
-// ------------------ CORE LOGIC ------------------
+// --- Core Business Logic ---
+
+/**
+ * Calculates the average number of miles driven per day based on a series of odometer readings.
+ * @param {Array<object>} points - An array of odometer points, each with a `date` and `odo` reading.
+ * @returns {number} The calculated average miles per day.
+ */
 function milesPerDayFromHistory(points) {
   if (!points?.length || points.length < 2) return 30;
   const a = points[points.length - 2];
@@ -53,6 +89,13 @@ function milesPerDayFromHistory(points) {
   const miles = b.odo - a.odo;
   return Math.max(0, Math.round((miles / Math.max(days, 1)) * 10) / 10);
 }
+/**
+ * Projects the estimated date when a target mileage will be reached.
+ * @param {number} currentMiles - The current odometer reading.
+ * @param {number} targetMiles - The target odometer reading.
+ * @param {number} milesPerDay - The average miles driven per day.
+ * @returns {string} The projected date as a localized string.
+ */
 function projectDateByMiles(currentMiles, targetMiles, milesPerDay) {
   const remaining = Math.max(0, targetMiles - currentMiles);
   const days = remaining / Math.max(milesPerDay, 1);
@@ -61,6 +104,9 @@ function projectDateByMiles(currentMiles, targetMiles, milesPerDay) {
   return d.toLocaleDateString();
 }
 
+/**
+ * A mapping of service keys to their corresponding Lucide icon components.
+ */
 const ICON_MAP = {
   oil: Droplets,
   fuel: Fuel,
@@ -69,6 +115,15 @@ const ICON_MAP = {
   coolant: Snowflake,
 };
 
+/**
+ * Builds a list of maintenance recommendations based on the current mileage and service history.
+ * NOTE: This function uses hardcoded last service mileages, making it suitable only for this prototype.
+ * @param {object} params - The function parameters.
+ * @param {number} params.currentMiles - The current odometer reading.
+ * @param {object} params.carfax - The Carfax history data, including odometer points.
+ * @param {object} params.schedule - The maintenance schedule with service intervals.
+ * @returns {object} An object containing the calculated miles per day (`mpd`) and the list of recommendations (`recs`).
+ */
 function buildRecommendations({ currentMiles, carfax, schedule }) {
   const mpd = milesPerDayFromHistory(carfax.points);
   const risks = {
@@ -79,7 +134,8 @@ function buildRecommendations({ currentMiles, carfax, schedule }) {
     coolant: "Overheating, head gasket leaks",
   };
 
-  // Last-known mileages (from your earlier data)
+  // NOTE: These last service mileages are hardcoded for the prototype.
+  // In a real application, this data would be fetched from a database.
   const lastOilMiles = 94615;
   const lastFuelMiles = 85879;
   const lastAirMiles = 82648;
@@ -106,7 +162,16 @@ function buildRecommendations({ currentMiles, carfax, schedule }) {
   return { mpd, recs };
 }
 
-// ------------------ CUSTOMER VIEW ------------------
+// --- View-Specific Components ---
+
+/**
+ * A component that renders the maintenance report from the customer's perspective.
+ * It provides a simplified view with a print/save option.
+ * @param {object} props - The component props.
+ * @param {object} props.data - The recommendation data from `buildRecommendations`.
+ * @param {number} props.currentMiles - The current odometer reading.
+ * @returns {JSX.Element} The rendered customer report.
+ */
 function CustomerReport({ data, currentMiles }) {
   return (
     <div className="p-6 space-y-4">
@@ -143,7 +208,14 @@ function CustomerReport({ data, currentMiles }) {
   );
 }
 
-// ------------------ ADVISOR VIEW ------------------
+/**
+ * A component that renders the maintenance report from the service advisor's perspective.
+ * It includes more details and a "Schedule Service" button.
+ * @param {object} props - The component props.
+ * @param {object} props.data - The recommendation data from `buildRecommendations`.
+ * @param {number} props.currentMiles - The current odometer reading.
+ * @returns {JSX.Element} The rendered advisor report.
+ */
 function AdvisorReport({ data, currentMiles }) {
   return (
     <div className="p-6 space-y-6">
@@ -187,6 +259,13 @@ function AdvisorReport({ data, currentMiles }) {
   );
 }
 
+/**
+ * A component that fetches and displays a timeline of past service events for a given VIN.
+ * @param {object} props - The component props.
+ * @param {string} props.vin - The VIN of the vehicle.
+ * @param {number} props.refreshToken - A token that, when changed, triggers a refetch of the timeline data.
+ * @returns {JSX.Element} The rendered timeline component.
+ */
 function Timeline({ vin, refreshToken }) {
   const [events, setEvents] = useState([]);
 
@@ -218,14 +297,24 @@ function Timeline({ vin, refreshToken }) {
   );
 }
 
-// ------------------ SHELL COMPONENT ------------------
+// --- Main Page Component ---
+
+/**
+ * The main shell component for the Maintenance MVP page.
+ * It manages the state for the view (advisor/customer), fetches the initial data,
+ * and orchestrates the rendering of the different view components and the timeline.
+ * @returns {JSX.Element} The rendered maintenance page.
+ */
 export default function MOSMaintenanceMVP() {
+  // NOTE: Hardcoded VIN and mileage for prototype purposes.
   const VIN = "1FT8W3BT0BEA08647";
   const [currentMiles] = useState(103265);
+
   const [data, setData] = useState(null);
   const [view, setView] = useState("advisor"); // "advisor" | "customer"
   const [refreshToken, setRefreshToken] = useState(0);
 
+  // Fetch maintenance recommendations when the component mounts.
   useEffect(() => {
     (async () => {
       const result = await apiGet(`/api/recs/${VIN}?mileage=${currentMiles}`);
@@ -233,21 +322,24 @@ export default function MOSMaintenanceMVP() {
     })();
   }, [currentMiles]);
 
+  // Display a loading message while data is being fetched.
   if (!data) return <div className="p-6">Loading…</div>;
 
   return (
     <div className="p-4">
+      {/* View switcher buttons */}
       <div className="flex gap-2 mb-4">
         <Button variant={view === "advisor" ? "default" : "outline"} onClick={() => setView("advisor")}>Advisor View</Button>
         <Button variant={view === "customer" ? "default" : "outline"} onClick={() => setView("customer")}>Customer View</Button>
-        {/* Backfill button removed */}
         <Button variant="outline" onClick={() => setRefreshToken((x) => x + 1)}>Refresh Timeline</Button>
       </div>
 
+      {/* Render the appropriate report based on the selected view */}
       {view === "advisor"
         ? <AdvisorReport data={data} currentMiles={currentMiles} />
         : <CustomerReport data={data} currentMiles={currentMiles} />}
 
+      {/* Render the service timeline */}
       <Timeline vin={VIN} refreshToken={refreshToken} />
     </div>
   );
